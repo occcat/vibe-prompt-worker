@@ -147,5 +147,6 @@ export type V2SnapshotListBody = {
 };
 
 export type ErrorBody = {
-  error: { code: string; message: string };
+  error: { code: string; message: string; reason?: string };
+  currentEtag?: string;
 };

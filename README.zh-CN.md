@@ -23,11 +23,14 @@ dirty set、tombstone、索引或批量推送 API。
 npm ci
 npx wrangler login
 npm run deploy
+
+# 生成高强度的 Worker 访问密钥（AUTH_VALUE），运行 secret 时粘贴：
+openssl rand -base64 32
 npm run secret
 ```
 
 `npm run secret` 会把 `AUTH_VALUE` 写入 Worker Secret。
-它应是足够长的随机值，且不能提交到仓库。
+它应是足够长的随机值（例如用 `openssl rand -base64 32` 生成），且不能提交到仓库。
 客户端使用下式生成小写十六进制 Bearer token：
 
 ```text
@@ -69,8 +72,15 @@ X-Vibe-Prompt-Protocol: 2
 
 ### 健康检查
 
-`GET /v2/health` 返回 `vibe-prompt.health/2`、协议版本 `2`、后端 `r2-snapshot`，以及
-`snapshot-head`、`snapshot-history`、`etag` 和 `if-match` 能力。
+`GET /` 在请求头 `Accept` 包含 `text/html` 时返回自托管状态与配置指引页，其余请求保持返回纯文本
+`"vibe-prompt-worker"`。`GET /v2/health` 返回 `vibe-prompt.health/2`、协议版本 `2`、后端
+`r2-snapshot`、`snapshot-head`/`snapshot-history`/`etag`/`if-match` 能力，以及
+`authConfigured` 和 `storageConfigured` 布尔状态。
+
+缺少 Bearer token 返回 `401` 并附带 `WWW-Authenticate: Bearer`；缺少 `AUTH_VALUE` 或
+`SNAPSHOTS` 绑定返回 `503`，保留 `error.code: "misconfigured"` 并通过 `error.reason`
+区分 `"auth_not_configured"` 与 `"storage_not_configured"`；`412 precondition_failed`
+在已知当前版本时会附带顶层 `currentEtag`。CORS 允许 `X-Vibe-Prompt-Device-Id` 请求头。
 
 ### 不可变快照
 

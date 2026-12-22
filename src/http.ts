@@ -19,6 +19,16 @@ export type ErrorCode =
   | "gc_backlog_full"
   | "storage_unavailable";
 
+export type MisconfiguredReason =
+  | "auth_not_configured"
+  | "storage_not_configured";
+
+export type ErrorResponseOptions = {
+  reason?: MisconfiguredReason;
+  extra?: Record<string, unknown>;
+  headers?: HeadersInit;
+};
+
 export function jsonResponse(
   data: unknown,
   status = 200,
@@ -33,7 +43,11 @@ export function errorResponse(
   status: number,
   code: ErrorCode,
   message: string,
-  extra?: Record<string, unknown>,
+  options?: ErrorResponseOptions,
 ): Response {
-  return jsonResponse({ error: { code, message }, ...extra }, status);
+  const error: Record<string, string> = { code, message };
+  if (options?.reason !== undefined) {
+    error.reason = options.reason;
+  }
+  return jsonResponse({ error, ...options?.extra }, status, options?.headers);
 }

@@ -1,6 +1,7 @@
 import { verifyAuthorization } from "./auth";
 import { errorResponse, jsonResponse } from "./http";
 import { routeSnapshotApi } from "./snapshot-api";
+import { renderStatusPage } from "./status-page";
 
 const WORKER_NAME = "vibe-prompt-worker";
 const HEALTH_SCHEMA = "vibe-prompt.health/2";
@@ -23,6 +24,7 @@ const CORS_HEADERS = {
     "Content-Type",
     "If-Match",
     "If-None-Match",
+    "X-Vibe-Prompt-Device-Id",
     "X-Vibe-Prompt-Protocol",
   ].join(", "),
   "Access-Control-Expose-Headers": "ETag, X-Vibe-Prompt-Manifest-ETag",
@@ -34,15 +36,41 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-async function handleRequest(request: Request, env: Env): Promise<Response> {
-  const pathname = new URL(request.url).pathname;
+async function handleRequest(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const pathname = url.pathname;
 
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204 });
   }
   if (request.method === "GET" && pathname === "/") {
+    if (acceptsHtml(request)) {
+      return new Response(
+        renderStatusPage({
+          origin: url.origin,
+          authConfigured: isAuthConfigured(env.AUTH_VALUE),
+          storageConfigured: snapshotsBucket(env) !== null,
+        }),
+        {
+          status: 200,
+          headers: {
+            "cache-control": "no-store",
+            "content-type": "text/html; charset=utf-8",
+            "vary": "Accept",
+            "x-content-type-options": "nosniff",
+          },
+        },
+      );
+    }
     return new Response(WORKER_NAME, {
-      headers: { "content-type": "text/plain" },
+      status: 200,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "vary": "Accept",
+      },
     });
   }
   if (request.method === "GET" && pathname === "/v2/health") {
@@ -53,6 +81,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       backend: "r2-snapshot",
       capabilities: [...HEALTH_CAPABILITIES],
       authConfigured: isAuthConfigured(env.AUTH_VALUE),
+      storageConfigured: snapshotsBucket(env) !== null,
     });
   }
   if (pathname === "/v1" || pathname.startsWith("/v1/")) {
@@ -60,30 +89,50 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (!isAuthConfigured(env.AUTH_VALUE)) {
-    return errorResponse(503, "misconfigured", "Must set AUTH_VALUE environment.");
+    return errorResponse(
+      503,
+      "misconfigured",
+      "Server is missing the AUTH_VALUE secret. Configure it in your Worker secrets and retry.",
+      { reason: "auth_not_configured" },
+    );
   }
   const authorization = await verifyAuthorization(
     request.headers.get("Authorization"),
     env.AUTH_VALUE,
   );
   if (authorization === "missing") {
-    return errorResponse(401, "unauthorized", "Missing Authorization bearer token.");
+    return errorResponse(
+      401,
+      "unauthorized",
+      "Missing Authorization bearer token. Provide your Worker access key (AUTH_VALUE).",
+      { headers: { "WWW-Authenticate": "Bearer" } },
+    );
   }
   if (authorization === "invalid") {
-    return errorResponse(403, "forbidden", "Sorry, you have supplied an invalid key.");
+    return errorResponse(
+      403,
+      "forbidden",
+      "Invalid Worker access key. Verify the Authorization bearer token matches AUTH_VALUE.",
+    );
   }
   if (hasInvalidProtocol(request)) {
     return errorResponse(
       400,
       "invalid_protocol",
-      `X-Vibe-Prompt-Protocol must be ${PROTOCOL_VERSION}.`,
+      `Unsupported protocol version. X-Vibe-Prompt-Protocol must be ${PROTOCOL_VERSION}.`,
     );
   }
 
   if (pathname === "/v2/head" || pathname.startsWith("/v2/snapshots")) {
     const bucket = snapshotsBucket(env);
     if (bucket === null) {
-      return errorResponse(503, "misconfigured", "Must bind SNAPSHOTS R2 bucket.");
+      return errorResponse(
+        503,
+        "misconfigured",
+        "R2 bucket binding 'SNAPSHOTS' is not configured on this Worker. " +
+          "Bind it in Wrangler or the Cloudflare dashboard and redeploy.",
+        { reason: "storage_not_configured" },
+      );
     }
     const response = await routeSnapshotApi(request, bucket);
     if (response !== null) {
@@ -91,6 +140,11 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     }
   }
   return errorResponse(404, "not_found", "Not Found");
+}
+
+function acceptsHtml(request: Request): boolean {
+  const accept = request.headers.get("Accept");
+  return accept !== null && accept.toLowerCase().includes("text/html");
 }
 
 function isAuthConfigured(value: string | undefined): value is string {

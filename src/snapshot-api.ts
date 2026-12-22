@@ -82,7 +82,7 @@ export async function routeSnapshotApi(
   const parsed = parseSnapshotRoute(pathname);
   if (parsed === null) {
     if (pathname === "/v2/snapshots" || pathname.startsWith("/v2/snapshots/")) {
-      return errorResponse(400, "invalid_path", "Invalid path.");
+      return errorResponse(400, "invalid_path", "Invalid snapshot path.");
     }
     return null;
   }
@@ -116,7 +116,7 @@ async function routeHead(request: Request, bucket: R2Bucket): Promise<Response> 
 }
 
 async function getHead(bucket: R2Bucket): Promise<Response> {
-  const loaded = await loadAndCleanManifest(bucket);
+  const loaded = await loadManifest(bucket);
   if (loaded.type === "error") {
     return loaded.response;
   }
@@ -137,17 +137,17 @@ async function putHead(request: Request, bucket: R2Bucket): Promise<Response> {
   }
   const read = await readBodyAtMost(request, MAX_HEAD_BYTES);
   if (read.type === "too_large") {
-    return errorResponse(413, "payload_too_large", "Payload too large.");
+    return errorResponse(413, "payload_too_large", "Head payload exceeds the 16 KiB limit.");
   }
   if (read.type === "error") {
     return invalidBody();
   }
   const input = parseHeadInput(read.body);
   if (input === null) {
-    return errorResponse(400, "invalid_json", "Invalid JSON.");
+    return errorResponse(400, "invalid_json", "Invalid JSON body for head update.");
   }
 
-  const loaded = await loadAndCleanManifest(bucket);
+  const loaded = await loadManifest(bucket);
   if (loaded.type === "error") {
     return loaded.response;
   }
@@ -156,7 +156,7 @@ async function putHead(request: Request, bucket: R2Bucket): Promise<Response> {
     return precondition.response;
   }
   if (!loaded.state.document.snapshots.some((item) => item.name === input.snapshot)) {
-    return errorResponse(404, "snapshot_not_found", "Snapshot not found.");
+    return errorResponse(404, "snapshot_not_found", "Referenced snapshot does not exist.");
   }
 
   const head: HeadDocument = {
@@ -170,7 +170,7 @@ async function putHead(request: Request, bucket: R2Bucket): Promise<Response> {
     return stored.response;
   }
   if (stored.type === "conflict") {
-    return preconditionFailed();
+    return preconditionFailed(await readCurrentManifestEtag(bucket));
   }
   return jsonResponse(
     head,
@@ -202,7 +202,7 @@ async function listSnapshots(bucket: R2Bucket): Promise<Response> {
 }
 
 async function getSnapshot(bucket: R2Bucket, filename: string): Promise<Response> {
-  const loaded = await loadAndCleanManifest(bucket);
+  const loaded = await loadManifest(bucket);
   if (loaded.type === "error") {
     return loaded.response;
   }
@@ -218,7 +218,7 @@ async function getSnapshot(bucket: R2Bucket, filename: string): Promise<Response
     return storageUnavailable();
   }
   if (object === null || httpEtag(object) !== item.etag || object.size !== item.size) {
-    return errorResponse(500, "invalid_storage", "Stored snapshot is invalid.");
+    return errorResponse(500, "invalid_storage", "Stored snapshot integrity check failed.");
   }
   return new Response(object.body, {
     status: 200,
@@ -250,32 +250,36 @@ async function putSnapshot(
   }
   const declaredLength = contentLength(request);
   if (declaredLength !== null && declaredLength > MAX_SNAPSHOT_BYTES) {
-    return errorResponse(413, "payload_too_large", "Payload too large.");
+    return errorResponse(413, "payload_too_large", "Snapshot exceeds the 20 MiB limit.");
   }
   const read = await readBodyAtMost(request, MAX_SNAPSHOT_BYTES);
   if (read.type === "too_large") {
-    return errorResponse(413, "payload_too_large", "Payload too large.");
+    return errorResponse(413, "payload_too_large", "Snapshot exceeds the 20 MiB limit.");
   }
   if (read.type === "error") {
     return invalidBody();
   }
   if (!hasVpbeMagic(read.body)) {
-    return errorResponse(400, "invalid_magic", "Invalid magic.");
+    return errorResponse(
+      400,
+      "invalid_magic",
+      "Unrecognized snapshot format (expected encrypted VPBE header).",
+    );
   }
 
-  const loaded = await loadAndCleanManifest(bucket);
+  const loaded = await loadManifest(bucket);
   if (loaded.type === "error") {
     return loaded.response;
   }
   if (loaded.state.document.snapshots.some((item) => item.name === filename)) {
-    return preconditionFailed();
+    return preconditionFailed(manifestQuotedEtag(loaded.state));
   }
   const body = await storeBodyGeneration(bucket, read.body);
   if (body.type === "error") {
     return body.response;
   }
   if (body.type === "conflict") {
-    return preconditionFailed();
+    return preconditionFailed(manifestQuotedEtag(loaded.state));
   }
   const item: ManifestItem = {
     name: filename,
@@ -293,7 +297,7 @@ async function putSnapshot(
     return stored.response;
   }
   if (stored.type === "conflict") {
-    return preconditionFailed();
+    return preconditionFailed(await readCurrentManifestEtag(bucket));
   }
   return new Response(null, {
     status: 201,
@@ -313,37 +317,45 @@ async function deleteSnapshot(
   if (ifMatch === null || ifMatch === "") {
     return preconditionRequired();
   }
-  const loaded = await loadAndCleanManifest(bucket);
+  const loaded = await loadManifest(bucket);
   if (loaded.type === "error") {
     return loaded.response;
   }
-  const item = loaded.state.document.snapshots.find((candidate) => candidate.name === filename);
+  let state = loaded.state;
+  if (state.document.pendingDeletes.length >= MAX_PENDING_DELETES) {
+    state = await cleanPendingDeletes(bucket, state, GC_DELETE_BUDGET);
+  }
+  const item = state.document.snapshots.find((candidate) => candidate.name === filename);
   if (item === undefined) {
     return errorResponse(404, "not_found", "Not Found");
   }
   if (item.etag !== ifMatch) {
-    return preconditionFailed();
+    return preconditionFailed(item.etag);
   }
-  if (loaded.state.document.head?.snapshot === filename) {
-    return errorResponse(409, "snapshot_is_head", "Current snapshot cannot be deleted.");
+  if (state.document.head?.snapshot === filename) {
+    return errorResponse(409, "snapshot_is_head", "The active head snapshot cannot be deleted.");
   }
-  if (loaded.state.document.pendingDeletes.length >= MAX_PENDING_DELETES) {
-    return errorResponse(503, "gc_backlog_full", "Snapshot cleanup backlog is full.");
+  if (state.document.pendingDeletes.length >= MAX_PENDING_DELETES) {
+    return errorResponse(
+      503,
+      "gc_backlog_full",
+      "Too many deleted snapshots are waiting for cleanup. Retry shortly.",
+    );
   }
 
   const next: ManifestDocument = {
-    ...loaded.state.document,
-    snapshots: loaded.state.document.snapshots.filter(
+    ...state.document,
+    snapshots: state.document.snapshots.filter(
       (candidate) => candidate.name !== filename,
     ),
-    pendingDeletes: [...loaded.state.document.pendingDeletes, item.bodyKey],
+    pendingDeletes: [...state.document.pendingDeletes, item.bodyKey],
   };
-  const stored = await storeManifest(bucket, loaded.state, next);
+  const stored = await storeManifest(bucket, state, next);
   if (stored.type === "error") {
     return stored.response;
   }
   if (stored.type === "conflict") {
-    return preconditionFailed();
+    return preconditionFailed(await readCurrentManifestEtag(bucket));
   }
 
   const cleaned = await cleanPendingDeletes(
@@ -355,7 +367,7 @@ async function deleteSnapshot(
     status: 204,
     headers: {
       ETag: item.etag,
-      [MANIFEST_ETAG_HEADER]: quotedEtag(cleaned.etag!),
+      [MANIFEST_ETAG_HEADER]: quotedEtag(cleaned.etag ?? stored.object.etag),
     },
   });
 }
@@ -500,7 +512,7 @@ async function loadManifest(bucket: R2Bucket): Promise<ManifestLoadResult> {
   if (document === null) {
     return {
       type: "error",
-      response: errorResponse(500, "invalid_storage", "Stored manifest is invalid."),
+      response: errorResponse(500, "invalid_storage", "Stored manifest is invalid or corrupted."),
     };
   }
   return { type: "ok", state: { document, etag: object.etag } };
@@ -759,11 +771,12 @@ function evaluateHeadPrecondition(
   if (ifNoneMatch === "*" && ifMatch === null) {
     return state.document.head === null
       ? { type: "ok", create: true }
-      : { type: "error", response: preconditionFailed() };
+      : { type: "error", response: preconditionFailed(manifestQuotedEtag(state)) };
   }
   if (ifMatch !== null && ifMatch !== "" && ifNoneMatch === null) {
-    if (state.etag === null || ifMatch !== `"${state.etag}"`) {
-      return { type: "error", response: preconditionFailed() };
+    const currentEtag = manifestQuotedEtag(state);
+    if (currentEtag === undefined || ifMatch !== currentEtag) {
+      return { type: "error", response: preconditionFailed(currentEtag) };
     }
     return { type: "ok", create: false };
   }
@@ -797,10 +810,22 @@ function hasContentType(request: Request, expected: string): boolean {
   return request.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() === expected;
 }
 
+function manifestQuotedEtag(state: ManifestState): string | undefined {
+  return state.etag === null ? undefined : quotedEtag(state.etag);
+}
+
+async function readCurrentManifestEtag(bucket: R2Bucket): Promise<string | undefined> {
+  try {
+    const head = await bucket.head(MANIFEST_KEY);
+    return head === null ? undefined : httpEtag(head);
+  } catch {
+    return undefined;
+  }
+}
+
 function manifestEtagHeaders(state: ManifestState): HeadersInit | undefined {
-  return state.etag === null
-    ? undefined
-    : manifestRevisionHeaders(quotedEtag(state.etag));
+  const etag = manifestQuotedEtag(state);
+  return etag === undefined ? undefined : manifestRevisionHeaders(etag);
 }
 
 function manifestRevisionHeaders(etag: string): HeadersInit {
@@ -827,14 +852,23 @@ function preconditionRequired(): Response {
   return errorResponse(
     428,
     "precondition_required",
-    "If-Match or If-None-Match is required.",
+    "If-Match or If-None-Match header is required.",
   );
 }
 
-function preconditionFailed(): Response {
-  return errorResponse(412, "precondition_failed", "Precondition failed.");
+function preconditionFailed(currentEtag?: string): Response {
+  return errorResponse(
+    412,
+    "precondition_failed",
+    "Remote state changed or this snapshot already exists. Refresh and retry.",
+    currentEtag === undefined ? undefined : { extra: { currentEtag } },
+  );
 }
 
 function storageUnavailable(): Response {
-  return errorResponse(503, "storage_unavailable", "R2 storage is unavailable.");
+  return errorResponse(
+    503,
+    "storage_unavailable",
+    "R2 storage is temporarily unavailable. Retry shortly.",
+  );
 }

@@ -1,6 +1,9 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
+import worker from "../src/index";
+import { routeSnapshotApi } from "../src/snapshot-api";
+
 import {
   authHeaders,
   configuredEnv,
@@ -129,18 +132,46 @@ describe("snapshot-only v2 health and auth", () => {
       backend: "r2-snapshot",
       capabilities: ["snapshot-head", "snapshot-history", "etag", "if-match"],
       authConfigured: true,
+      storageConfigured: true,
     });
   });
 
-  it("requires the existing derived Bearer token", async () => {
-    const missing = await fetchConfigured(V2_SNAPSHOTS_URL);
-    expect(missing.status).toBe(401);
-    expect(missing.headers.get("Cache-Control")).toBe("no-store, no-transform");
-    const invalid = await fetchConfigured(V2_SNAPSHOTS_URL, {
+  it("requires the existing derived Bearer token and returns WWW-Authenticate on 401", async () => {
+    const missingAuth = await fetchWithEnv(
+      { ...env, AUTH_VALUE: undefined },
+      V2_SNAPSHOTS_URL,
+    );
+    expect(missingAuth.status).toBe(503);
+    expect(missingAuth.headers.get("Cache-Control")).toBe("no-store, no-transform");
+    expect(await missingAuth.json()).toEqual({
+      error: {
+        code: "misconfigured",
+        reason: "auth_not_configured",
+        message: "Server is missing the AUTH_VALUE secret. " +
+          "Configure it in your Worker secrets and retry.",
+      },
+    });
+
+    const unauthenticated = await fetchConfigured(V2_SNAPSHOTS_URL);
+    expect(unauthenticated.status).toBe(401);
+    expect(unauthenticated.headers.get("Cache-Control")).toBe("no-store, no-transform");
+    expect(unauthenticated.headers.get("WWW-Authenticate")).toBe("Bearer");
+    expect((await unauthenticated.json() as ErrorBody).error).toEqual({
+      code: "unauthorized",
+      message: "Missing Authorization bearer token. Provide your Worker access key (AUTH_VALUE).",
+    });
+
+    const forbidden = await fetchConfigured(V2_SNAPSHOTS_URL, {
       headers: { Authorization: "Bearer wrong" },
     });
-    expect(invalid.status).toBe(403);
-    expect(invalid.headers.get("Cache-Control")).toBe("no-store, no-transform");
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.headers.get("Cache-Control")).toBe("no-store, no-transform");
+    expect((await forbidden.json() as ErrorBody).error).toEqual({
+      code: "forbidden",
+      message: "Invalid Worker access key. " +
+        "Verify the Authorization bearer token matches AUTH_VALUE.",
+    });
+
     expect((await listV2Snapshots()).status).toBe(200);
   });
 
@@ -203,11 +234,14 @@ describe("snapshot-only v2 immutable snapshots", () => {
     expect(Date.parse(listed.items[0]?.createdAt ?? "")).not.toBeNaN();
   });
 
-  it("prevents overwriting an immutable name with If-None-Match:*", async () => {
-    expect((await putV2Snapshot(FIRST, vpbeBody(0x11))).status).toBe(201);
+  it("prevents overwriting an immutable name and returns currentEtag", async () => {
+    const created = await putV2Snapshot(FIRST, vpbeBody(0x11));
+    expect(created.status).toBe(201);
     const duplicate = await putV2Snapshot(FIRST, vpbeBody(0x22));
     expect(duplicate.status).toBe(412);
-    expect((await duplicate.json() as ErrorBody).error.code).toBe("precondition_failed");
+    const duplicateBody = await duplicate.json() as ErrorBody;
+    expect(duplicateBody.error.code).toBe("precondition_failed");
+    expect(duplicateBody.currentEtag).toBe(created.headers.get("X-Vibe-Prompt-Manifest-ETag"));
     expect(new Uint8Array(await (await getV2Snapshot(FIRST)).arrayBuffer()))
       .toEqual(vpbeBody(0x11));
   });
@@ -295,6 +329,7 @@ describe("snapshot-only v2 current head", () => {
 
     const weakUpdate = await putV2Head(SECOND, { "If-Match": `W/${firstEtag}` });
     expect(weakUpdate.status).toBe(412);
+    expect((await weakUpdate.json() as ErrorBody).currentEtag).toBe(firstEtag);
     const updated = await putV2Head(SECOND, { "If-Match": firstEtag! });
     expect(updated.status).toBe(200);
     expectV2IntegrityHeaders(updated);
@@ -322,20 +357,34 @@ describe("snapshot-only v2 current head", () => {
       "If-Match": initialHead.headers.get("ETag")!,
     });
     expect(stale.status).toBe(412);
+    expect((await stale.json() as ErrorBody).currentEtag).toBe(secondManifestEtag);
     const published = await putV2Head(SECOND, { "If-Match": secondManifestEtag! });
     expect(published.status).toBe(200);
     expect(await published.json()).toMatchObject({ snapshot: SECOND });
   });
 
-  it("returns 412 for stale create/update and 404 for missing snapshot", async () => {
+  it("returns 412 with currentEtag on stale writes and 404 for missing snapshot", async () => {
+    const emptyStale = await putV2Head(FIRST, { "If-Match": '"stale"' });
+    expect(emptyStale.status).toBe(412);
+    const emptyStaleBody = await emptyStale.json() as ErrorBody;
+    expect(emptyStaleBody.error.code).toBe("precondition_failed");
+    expect(emptyStaleBody.currentEtag).toBeUndefined();
+
     expect((await putV2Snapshot(FIRST, vpbeBody())).status).toBe(201);
     const created = await putV2Head(FIRST, { "If-None-Match": "*" });
     expect(created.status).toBe(201);
+    const currentHeadEtag = created.headers.get("ETag")!;
 
-    expect((await putV2Head(FIRST, { "If-None-Match": "*" })).status).toBe(412);
-    expect((await putV2Head(FIRST, { "If-Match": '"stale"' })).status).toBe(412);
+    const duplicateCreate = await putV2Head(FIRST, { "If-None-Match": "*" });
+    expect(duplicateCreate.status).toBe(412);
+    expect((await duplicateCreate.json() as ErrorBody).currentEtag).toBe(currentHeadEtag);
+
+    const staleUpdate = await putV2Head(FIRST, { "If-Match": '"stale"' });
+    expect(staleUpdate.status).toBe(412);
+    expect((await staleUpdate.json() as ErrorBody).currentEtag).toBe(currentHeadEtag);
+
     const missing = await putV2Head(SECOND, {
-      "If-Match": created.headers.get("ETag")!,
+      "If-Match": currentHeadEtag,
     });
     expect(missing.status).toBe(404);
     expect((await missing.json() as ErrorBody).error.code).toBe("snapshot_not_found");
@@ -381,9 +430,12 @@ describe("snapshot-only v2 current head", () => {
     expect((await current.json() as ErrorBody).error.code).toBe("snapshot_is_head");
 
     expect((await deleteV2Snapshot(SECOND)).status).toBe(428);
-    expect((await deleteV2Snapshot(SECOND, '"stale"')).status).toBe(412);
-    expect((await deleteV2Snapshot(SECOND, `W/${second.headers.get("ETag")}`)).status)
-      .toBe(412);
+    const staleDelete = await deleteV2Snapshot(SECOND, '"stale"');
+    expect(staleDelete.status).toBe(412);
+    expect((await staleDelete.json() as ErrorBody).currentEtag).toBe(second.headers.get("ETag"));
+    const weakDelete = await deleteV2Snapshot(SECOND, `W/${second.headers.get("ETag")}`);
+    expect(weakDelete.status).toBe(412);
+    expect((await weakDelete.json() as ErrorBody).currentEtag).toBe(second.headers.get("ETag"));
     const deleted = await deleteV2Snapshot(SECOND, second.headers.get("ETag")!);
     expect(deleted.status).toBe(204);
     expect(deleted.headers.get("Cache-Control")).toBe("no-store, no-transform");
@@ -397,14 +449,21 @@ describe("snapshot-only v2 current head", () => {
 });
 
 describe("snapshot-only v2 R2 failures", () => {
-  it("maps missing binding to misconfigured", async () => {
+  it("maps missing binding to misconfigured with storage_not_configured reason", async () => {
     const response = await fetchWithEnv(
       { ...configuredEnv(), SNAPSHOTS: undefined } as unknown as Env,
       V2_SNAPSHOTS_URL,
       { headers: await authHeaders() },
     );
     expect(response.status).toBe(503);
-    expect((await response.json() as ErrorBody).error.code).toBe("misconfigured");
+    expect(await response.json()).toEqual({
+      error: {
+        code: "misconfigured",
+        reason: "storage_not_configured",
+        message: "R2 bucket binding 'SNAPSHOTS' is not configured on this Worker. " +
+          "Bind it in Wrangler or the Cloudflare dashboard and redeploy.",
+      },
+    });
   });
 
   it("maps R2 exceptions to storage_unavailable", async () => {
@@ -461,7 +520,10 @@ describe("snapshot-only v2 manifest linearization", () => {
     const advanced = await putV2Head(SECOND, { "If-Match": oldManifestEtag });
     expect(advanced.status).toBe(200);
     releaseDeleteCas.resolve();
-    expect((await deleting).status).toBe(412);
+    const lostDelete = await deleting;
+    expect(lostDelete.status).toBe(412);
+    expect((await lostDelete.json() as ErrorBody).currentEtag)
+      .toBe(advanced.headers.get("ETag"));
 
     expect(await (await getV2Head()).json()).toMatchObject({ snapshot: SECOND });
     const listed = await (await listV2Snapshots()).json() as V2SnapshotListBody;
@@ -496,7 +558,9 @@ describe("snapshot-only v2 manifest linearization", () => {
     const deleted = await deleteV2Snapshot(SECOND, second.headers.get("ETag")!);
     expect(deleted.status).toBe(204);
     releaseHeadCas.resolve();
-    expect((await advancing).status).toBe(412);
+    const lostHead = await advancing;
+    expect(lostHead.status).toBe(412);
+    expect((await lostHead.json() as ErrorBody).currentEtag).toMatch(/^".+"$/);
 
     expect(await (await getV2Head()).json()).toMatchObject({ snapshot: FIRST });
     const listed = await (await listV2Snapshots()).json() as V2SnapshotListBody;
@@ -565,7 +629,10 @@ describe("snapshot-only v2 manifest linearization", () => {
     const secondUpdate = await putV2Head(THIRD, { "If-Match": etag });
     expect(secondUpdate.status).toBe(200);
     releaseCas.resolve();
-    expect((await firstUpdate).status).toBe(412);
+    const lostUpdate = await firstUpdate;
+    expect(lostUpdate.status).toBe(412);
+    expect((await lostUpdate.json() as ErrorBody).currentEtag)
+      .toBe(secondUpdate.headers.get("ETag"));
     expect(await (await getV2Head()).json()).toMatchObject({ snapshot: THIRD });
   });
 
@@ -644,9 +711,13 @@ describe("snapshot-only v2 manifest linearization", () => {
       },
     );
     await reachedRegistration.promise;
-    expect((await putV2Snapshot(THIRD, vpbeBody(0x33))).status).toBe(201);
+    const winningUpload = await putV2Snapshot(THIRD, vpbeBody(0x33));
+    expect(winningUpload.status).toBe(201);
     releaseRegistration.resolve();
-    expect((await losingUpload).status).toBe(412);
+    const lostUpload = await losingUpload;
+    expect(lostUpload.status).toBe(412);
+    expect((await lostUpload.json() as ErrorBody).currentEtag)
+      .toBe(winningUpload.headers.get("X-Vibe-Prompt-Manifest-ETag"));
 
     expect((await getV2Snapshot(SECOND)).status).toBe(404);
     const hidden = await (await listV2Snapshots()).json() as V2SnapshotListBody;
@@ -839,6 +910,135 @@ describe("snapshot-only v2 manifest linearization", () => {
     expect(await env.SNAPSHOTS.head(replacementKey)).not.toBeNull();
     expect(new Uint8Array(await (await getV2Snapshot(SECOND)).arrayBuffer()))
       .toEqual(replacementPayload);
+  });
+
+  it("keeps manifest ETag race-free without ctx.waitUntil manifest mutations", async () => {
+    const first = await putV2Snapshot(FIRST, vpbeBody(0x11));
+    expect(first.status).toBe(201);
+    const firstBodyKey = await bodyKeyFor(FIRST);
+
+    const waitUntilTasks: Promise<unknown>[] = [];
+    const customCtx = {
+      waitUntil(promise: Promise<unknown>) {
+        waitUntilTasks.push(promise);
+      },
+      passThroughOnException() {
+        return;
+      },
+    } as unknown as ExecutionContext;
+
+    // DELETE cleans inline (budget 1) with zero waitUntil tasks and returns the exact R2 manifest ETag.
+    const deleteResponse = await worker.fetch(
+      new Request(v2SnapshotUrl(FIRST), {
+        method: "DELETE",
+        headers: await v2WriteHeaders({ "If-Match": first.headers.get("ETag")! }),
+      }),
+      configuredEnv(),
+      customCtx,
+    );
+    expect(deleteResponse.status).toBe(204);
+    expect(waitUntilTasks).toHaveLength(0);
+    expect(await env.SNAPSHOTS.head(firstBodyKey)).toBeNull();
+    expect((await storedManifest()).pendingDeletes).toEqual([]);
+    const manifestAfterDelete = await env.SNAPSHOTS.head("manifest.json");
+    expect(deleteResponse.headers.get("X-Vibe-Prompt-Manifest-ETag"))
+      .toBe(`"${manifestAfterDelete!.etag}"`);
+
+    // Leave one pendingDelete behind and confirm GET /v2/snapshots/:name does NOT run GC or mutate manifest.json.
+    const second = await putV2Snapshot(SECOND, vpbeBody(0x22));
+    const third = await putV2Snapshot(THIRD, vpbeBody(0x33));
+    expect(second.status).toBe(201);
+    expect(third.status).toBe(201);
+    expect((await putV2Head(THIRD, { "If-None-Match": "*" })).status).toBe(201);
+    const secondBodyKey = await bodyKeyFor(SECOND);
+    const alwaysFail: R2Bucket["delete"] = async () => {
+      throw new Error("delete unavailable");
+    };
+    const failedDelete = await fetchWithEnv(
+      { ...configuredEnv(), SNAPSHOTS: overrideBucket({ delete: alwaysFail }) },
+      v2SnapshotUrl(SECOND),
+      {
+        method: "DELETE",
+        headers: await v2WriteHeaders({ "If-Match": second.headers.get("ETag")! }),
+      },
+    );
+    expect(failedDelete.status).toBe(204);
+    expect((await storedManifest()).pendingDeletes).toEqual([secondBodyKey]);
+    const manifestBeforeGet = await env.SNAPSHOTS.head("manifest.json");
+    expect(failedDelete.headers.get("X-Vibe-Prompt-Manifest-ETag"))
+      .toBe(`"${manifestBeforeGet!.etag}"`);
+
+    const downloaded = await worker.fetch(
+      new Request(v2SnapshotUrl(THIRD), { headers: await authHeaders() }),
+      configuredEnv(),
+      customCtx,
+    );
+    expect(downloaded.status).toBe(200);
+    expect(waitUntilTasks).toHaveLength(0);
+    expect((await env.SNAPSHOTS.head("manifest.json"))!.etag).toBe(manifestBeforeGet!.etag);
+    expect((await storedManifest()).pendingDeletes).toEqual([secondBodyKey]);
+
+    // GET /v2/snapshots cleans pendingDeletes inline with zero waitUntil tasks and returns the post-GC ETag.
+    const listResponse = await worker.fetch(
+      new Request(V2_SNAPSHOTS_URL, { headers: await authHeaders() }),
+      configuredEnv(),
+      customCtx,
+    );
+    expect(listResponse.status).toBe(200);
+    expect(waitUntilTasks).toHaveLength(0);
+    expect(await env.SNAPSHOTS.head(secondBodyKey)).toBeNull();
+    expect((await storedManifest()).pendingDeletes).toEqual([]);
+    const manifestAfterList = await env.SNAPSHOTS.head("manifest.json");
+    const expectedListEtag = `"${manifestAfterList!.etag}"`;
+    expect(listResponse.headers.get("ETag")).toBe(expectedListEtag);
+    expect(listResponse.headers.get("X-Vibe-Prompt-Manifest-ETag")).toBe(expectedListEtag);
+
+    // An immediate sequential PUT /v2/head using the list ETag succeeds without self-inflicted 412.
+    const headUpdate = await putV2Head(THIRD, { "If-Match": expectedListEtag });
+    expect(headUpdate.status).toBe(200);
+  });
+
+  it("preserves upload manifest ETag with pendingDeletes and supports inline GC", async () => {
+    const first = await putV2Snapshot(FIRST, vpbeBody(0x11));
+    const firstBodyKey = await bodyKeyFor(FIRST);
+    const second = await putV2Snapshot(SECOND, vpbeBody(0x22));
+    expect(second.status).toBe(201);
+    const initialHead = await putV2Head(SECOND, { "If-None-Match": "*" });
+    expect(initialHead.status).toBe(201);
+
+    const alwaysFail: R2Bucket["delete"] = async () => {
+      throw new Error("delete unavailable");
+    };
+    expect((await fetchWithEnv(
+      { ...configuredEnv(), SNAPSHOTS: overrideBucket({ delete: alwaysFail }) },
+      v2SnapshotUrl(FIRST),
+      {
+        method: "DELETE",
+        headers: await v2WriteHeaders({ "If-Match": first.headers.get("ETag")! }),
+      },
+    )).status).toBe(204);
+
+    // Upload THIRD while firstBodyKey is still in pendingDeletes, then publish head with If-Match.
+    const third = await putV2Snapshot(THIRD, vpbeBody(0x33));
+    expect(third.status).toBe(201);
+    const uploadManifestEtag = third.headers.get("X-Vibe-Prompt-Manifest-ETag")!;
+    expectStrongEtag(uploadManifestEtag);
+    const head = await putV2Head(THIRD, { "If-Match": uploadManifestEtag });
+    expect(head.status).toBe(200);
+    expect(await head.json()).toMatchObject({ snapshot: THIRD });
+
+    // Direct call to routeSnapshotApi runs cleanup inline and returns the final manifest ETag.
+    const inlineList = await routeSnapshotApi(
+      new Request(V2_SNAPSHOTS_URL, { headers: await authHeaders() }),
+      env.SNAPSHOTS,
+    );
+    expect(inlineList?.status).toBe(200);
+    expect(await env.SNAPSHOTS.head(firstBodyKey)).toBeNull();
+    expect((await storedManifest()).pendingDeletes).toEqual([]);
+    const finalManifest = await env.SNAPSHOTS.head("manifest.json");
+    expect(inlineList?.headers.get("ETag")).toBe(`"${finalManifest!.etag}"`);
+    expect(inlineList?.headers.get("X-Vibe-Prompt-Manifest-ETag"))
+      .toBe(`"${finalManifest!.etag}"`);
   });
 });
 
