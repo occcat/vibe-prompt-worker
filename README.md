@@ -24,11 +24,15 @@ Requirements: Node.js 22 or later and a Cloudflare account.
 npm ci
 npx wrangler login
 npm run deploy
+
+# Generate a strong Worker Access Key (AUTH_VALUE), then paste it when prompted:
+openssl rand -base64 32
 npm run secret
 ```
 
-`npm run secret` stores `AUTH_VALUE` as a Worker secret. It must be a long random value and must
-not be committed. The client derives its Bearer token as lowercase hex:
+`npm run secret` stores `AUTH_VALUE` as a Worker secret. It must be a long random value (for
+example from `openssl rand -base64 32`) and must not be committed. The client derives its Bearer
+token as lowercase hex:
 
 ```text
 SHA-256(UTF-8(AUTH_VALUE) || UTF-8("vibe-prompt-worker-v1"))
@@ -70,8 +74,16 @@ integrity and CAS ETags.
 
 ### Health
 
-`GET /v2/health` returns `vibe-prompt.health/2`, protocol version `2`, backend `r2-snapshot`, and
-the `snapshot-head`, `snapshot-history`, `etag`, and `if-match` capabilities.
+`GET /` returns a self-hosted HTML status and setup card when `Accept` includes `text/html`, and
+plain text `"vibe-prompt-worker"` otherwise. `GET /v2/health` returns `vibe-prompt.health/2`,
+protocol version `2`, backend `r2-snapshot`, the `snapshot-head`, `snapshot-history`, `etag`, and
+`if-match` capabilities, plus `authConfigured` and `storageConfigured` booleans.
+
+Missing bearer tokens return `401` with `WWW-Authenticate: Bearer`. Missing `AUTH_VALUE` or
+`SNAPSHOTS` bindings return `503` with `error.code: "misconfigured"` and `error.reason` set to
+`"auth_not_configured"` or `"storage_not_configured"`. `412 precondition_failed` responses attach
+top-level `currentEtag` when known. CORS allows `X-Vibe-Prompt-Device-Id` alongside the standard v2
+headers.
 
 ### Immutable snapshots
 
